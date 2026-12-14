@@ -2,7 +2,7 @@
 
 **Muse Multi** (`com.museai.container`) adalah aplikasi Android native (Kotlin + Jetpack Compose) yang berfungsi sebagai *container multi-akun* untuk `https://muse.ai`, dengan isolasi sesi penuh per profil melalui `androidx.webkit` (`ProfileStore` & `WebViewCompat.setProfile`). UI memakai gaya **Neo-Bento**.
 
-> **Versi saat ini:** `v1.3.2` (`versionCode 6`)
+> **Versi saat ini:** `v1.3.3` (`versionCode 7`)
 
 ---
 
@@ -17,6 +17,9 @@
 - **Workspace WebView (`WebViewWorkspaceScreen`)**: File chooser untuk upload, `DownloadManager` untuk unduhan, penanganan tombol *Back*, serta tombol pengalih akun **floating & draggable** yang menyimpan posisi terakhir.
 - **Sinkronisasi Kuota Token Otomatis (`v1.3.0`)**: Membaca kuota **Weekly** (persentase terpakai & tanggal reset) dan **Additional Tokens** (persentase terpakai, sisa token, status permanen) secara otomatis tanpa membuka menu General, melalui Server Action `fetchSubscriptionAction` pada sesi `muse.ai` yang sudah login.
 - **Release Optimization**: R8 minification (`isMinifyEnabled = true`), resource shrinking (`isShrinkResources = true`), akselerasi hardware, dan dukungan high refresh rate.
+
+### Fitur Baru v1.3.3 (unduhan blob lebih tahan gagal)
+- Perbaikan lanjutan unduhan `blob:`: Blob disimpan di registry `URL.createObjectURL` sejak halaman dimuat, jadi unduhan tetap terbaca walau URL-nya sudah di-revoke halaman setelah klik; `fetch` yang gagal dicoba ulang lewat XHR; kegagalan sekarang selalu menampilkan toast "Gagal mengunduh file" beserta alasannya, tidak diam lagi setelah "Mengunduh…".
 
 ### Fitur Baru v1.3.2 (unduhan blob/data)
 - **Unduhan `blob:` dan `data:` sekarang bisa**: sebelumnya unduhan dari muse.ai yang memakai URL `blob:` gagal dengan pesan "Unduhan skema blob belum didukung langsung", karena `DownloadManager` tidak bisa mengambil URL yang hanya hidup di konteks JS halaman. Sekarang isi file diambil lewat JS (`fetch` → potongan base64) dan ditulis ke folder **Download** melalui bridge (`MediaStore.Downloads` di Android 10+, folder Download khusus aplikasi di Android 8–9). Nama file diambil dari atribut `download` pada tautan bila ada.

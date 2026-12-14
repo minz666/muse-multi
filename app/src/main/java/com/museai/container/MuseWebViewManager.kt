@@ -208,6 +208,7 @@ class MuseWebViewManager {
                     super.onPageFinished(view, url)
                     if (view != null && url?.contains("muse.ai", ignoreCase = true) == true) {
                         view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                        view.evaluateJavascript(BLOB_REGISTRY_JS, null)
                     }
                 }
 
@@ -355,8 +356,42 @@ class MuseWebViewManager {
                   MuseContainerBridge.onBlobDownloadError(downloadId, String(msg || 'gagal'));
                 } catch (e) {}
               }
+              function sendBlob(blob) {
+                var type = blob.type || fallbackMime || 'application/octet-stream';
+                return blob.arrayBuffer().then(function(buf) {
+                  var bytes = new Uint8Array(buf);
+                  MuseContainerBridge.onBlobDownloadStart(downloadId, name, type);
+                  var CHUNK = 393216;
+                  for (var off = 0; off < bytes.length; off += CHUNK) {
+                    var slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
+                    var bin = '';
+                    var STEP = 32768;
+                    for (var j = 0; j < slice.length; j += STEP) {
+                      bin += String.fromCharCode.apply(
+                        null,
+                        slice.subarray(j, Math.min(j + STEP, slice.length))
+                      );
+                    }
+                    MuseContainerBridge.onBlobDownloadChunk(downloadId, btoa(bin));
+                  }
+                  MuseContainerBridge.onBlobDownloadEnd(downloadId);
+                });
+              }
+              function viaXhr() {
+                return new Promise(function(resolve, reject) {
+                  var xhr = new XMLHttpRequest();
+                  xhr.open('GET', url, true);
+                  xhr.responseType = 'blob';
+                  xhr.onload = function() {
+                    if (xhr.response) resolve(xhr.response);
+                    else reject(new Error('xhr kosong'));
+                  };
+                  xhr.onerror = function() { reject(new Error('xhr gagal')); };
+                  xhr.send();
+                });
+              }
+              var name = '';
               try {
-                var name = '';
                 var anchors = document.querySelectorAll('a[download]');
                 for (var i = 0; i < anchors.length; i++) {
                   if (anchors[i].href === url && anchors[i].getAttribute('download')) {
@@ -365,27 +400,27 @@ class MuseWebViewManager {
                   }
                 }
                 if (!name) name = fallbackName;
-                fetch(url).then(function(r) { return r.blob(); }).then(function(blob) {
-                  var type = blob.type || fallbackMime || 'application/octet-stream';
-                  return blob.arrayBuffer().then(function(buf) {
-                    var bytes = new Uint8Array(buf);
-                    MuseContainerBridge.onBlobDownloadStart(downloadId, name, type);
-                    var CHUNK = 393216;
-                    for (var off = 0; off < bytes.length; off += CHUNK) {
-                      var slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
-                      var bin = '';
-                      var STEP = 32768;
-                      for (var j = 0; j < slice.length; j += STEP) {
-                        bin += String.fromCharCode.apply(
-                          null,
-                          slice.subarray(j, Math.min(j + STEP, slice.length))
-                        );
-                      }
-                      MuseContainerBridge.onBlobDownloadChunk(downloadId, btoa(bin));
-                    }
-                    MuseContainerBridge.onBlobDownloadEnd(downloadId);
+                // 1) Blob dari registry createObjectURL (tahan revoke).
+                var registered = window.__museBlobRegistry &&
+                  window.__museBlobRegistry[url];
+                if (registered) {
+                  sendBlob(registered).catch(function(e) { fail(e && e.message); });
+                  return;
+                }
+                // 2) fetch, lalu 3) XHR sebagai cadangan.
+                fetch(url).then(function(r) {
+                  if (!r.ok && url.indexOf('blob:') !== 0 && url.indexOf('data:') !== 0) {
+                    throw new Error('http ' + r.status);
+                  }
+                  return r.blob();
+                }).then(sendBlob).catch(function(fetchErr) {
+                  viaXhr().then(sendBlob).catch(function(xhrErr) {
+                    fail(
+                      'fetch: ' + ((fetchErr && fetchErr.message) || fetchErr) +
+                      ' | xhr: ' + ((xhrErr && xhrErr.message) || xhrErr)
+                    );
                   });
-                }).catch(function(e) { fail(e && e.message); });
+                });
               } catch (e) {
                 fail(e && e.message);
               }
@@ -597,9 +632,17 @@ class MuseWebViewManager {
         @JavascriptInterface
         fun onBlobDownloadError(downloadId: String, message: String) {
             synchronized(blobLock) {
-                if (downloadId != blobDownloadId) return
-                closeBlobLocked(deletePartial = true)
-                toastOnMain("Gagal mengunduh file")
+                // Error bisa datang sebelum onBlobDownloadStart (mis. fetch
+                // blob gagal), saat blobDownloadId masih null. Tetap beri
+                // tahu pengguna, jangan diam saja setelah toast "Mengunduh…".
+                if (downloadId == blobDownloadId) {
+                    closeBlobLocked(deletePartial = true)
+                }
+                val reason = message.trim().take(80)
+                toastOnMain(
+                    if (reason.isEmpty()) "Gagal mengunduh file"
+                    else "Gagal mengunduh file: $reason"
+                )
             }
         }
 
@@ -740,6 +783,33 @@ class MuseWebViewManager {
 
     companion object {
         private const val MAX_WARM_WEBVIEWS = 3
+
+        // Simpan Blob di balik URL.createObjectURL supaya unduhan blob: tetap
+        // bisa dibaca walau halaman sudah me-revoke URL-nya setelah klik.
+        private val BLOB_REGISTRY_JS = """
+            (function() {
+              if (window.__museBlobRegistryInstalled) return;
+              window.__museBlobRegistryInstalled = true;
+              window.__museBlobRegistry = {};
+              var order = [];
+              var origCreate = URL.createObjectURL.bind(URL);
+              URL.createObjectURL = function(obj) {
+                var u = origCreate(obj);
+                try {
+                  if (obj && typeof obj.size === 'number') {
+                    window.__museBlobRegistry[u] = obj;
+                    order.push(u);
+                    while (order.length > 20) {
+                      var old = order.shift();
+                      delete window.__museBlobRegistry[old];
+                    }
+                  }
+                } catch (e) {}
+                return u;
+              };
+            })();
+        """.trimIndent()
+
         private val USAGE_OBSERVER_JS = """
             (function() {
               if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return;
