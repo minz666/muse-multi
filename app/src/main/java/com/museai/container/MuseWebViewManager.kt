@@ -2,14 +2,21 @@ package com.museai.container
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -25,6 +32,13 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.museai.container.ui.MuseAccount
 import com.museai.container.ui.MuseUsageQuota
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import org.json.JSONObject
 
 class MuseWebViewManager {
@@ -169,7 +183,10 @@ class MuseWebViewManager {
                 displayZoomControls = false
             }
 
-            addJavascriptInterface(MuseUsageBridge(account.id), "MuseContainerBridge")
+            addJavascriptInterface(
+                MuseUsageBridge(account.id, context.applicationContext),
+                "MuseContainerBridge"
+            )
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -224,6 +241,7 @@ class MuseWebViewManager {
             setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                 enqueueDownload(
                     context = context,
+                    webView = this,
                     profileId = account.id,
                     url = url,
                     userAgent = userAgent,
@@ -252,6 +270,7 @@ class MuseWebViewManager {
 
     private fun enqueueDownload(
         context: Context,
+        webView: WebView,
         profileId: String,
         url: String,
         userAgent: String,
@@ -260,6 +279,12 @@ class MuseWebViewManager {
     ) {
         val uri = Uri.parse(url)
         val scheme = uri.scheme?.lowercase()
+        if (scheme == "blob" || scheme == "data") {
+            // blob:/data: hanya hidup di konteks JS halaman, DownloadManager tidak
+            // bisa mengambilnya. Ambil isinya lewat JS lalu simpan via bridge.
+            startBlobDownload(webView, url, contentDisposition, mimeType)
+            return
+        }
         if (scheme != "https" && scheme != "http") {
             Toast.makeText(
                 context,
@@ -302,6 +327,85 @@ class MuseWebViewManager {
         }.onFailure {
             Toast.makeText(context, "Gagal memulai unduhan", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /**
+     * Unduhan blob:/data:: isi file hanya ada di konteks JS halaman, jadi JS yang
+     * mengambilnya (fetch -> arrayBuffer), memecahnya jadi potongan base64, dan
+     * mengirimkannya ke bridge [MuseUsageBridge.onBlobDownloadChunk] untuk ditulis
+     * ke folder Download. Nama file diambil dari atribut `download` pada anchor
+     * bila ada, selain itu dari Content-Disposition / fallback bertimestamp.
+     */
+    private fun startBlobDownload(
+        webView: WebView,
+        url: String,
+        contentDisposition: String,
+        mimeType: String
+    ) {
+        val downloadId = UUID.randomUUID().toString()
+        val fallbackName = fallbackDownloadName(contentDisposition, mimeType)
+        val js = """
+            (function() {
+              var url = ${JSONObject.quote(url)};
+              var downloadId = ${JSONObject.quote(downloadId)};
+              var fallbackName = ${JSONObject.quote(fallbackName)};
+              var fallbackMime = ${JSONObject.quote(mimeType)};
+              function fail(msg) {
+                try {
+                  MuseContainerBridge.onBlobDownloadError(downloadId, String(msg || 'gagal'));
+                } catch (e) {}
+              }
+              try {
+                var name = '';
+                var anchors = document.querySelectorAll('a[download]');
+                for (var i = 0; i < anchors.length; i++) {
+                  if (anchors[i].href === url && anchors[i].getAttribute('download')) {
+                    name = anchors[i].getAttribute('download');
+                    break;
+                  }
+                }
+                if (!name) name = fallbackName;
+                fetch(url).then(function(r) { return r.blob(); }).then(function(blob) {
+                  var type = blob.type || fallbackMime || 'application/octet-stream';
+                  return blob.arrayBuffer().then(function(buf) {
+                    var bytes = new Uint8Array(buf);
+                    MuseContainerBridge.onBlobDownloadStart(downloadId, name, type);
+                    var CHUNK = 393216;
+                    for (var off = 0; off < bytes.length; off += CHUNK) {
+                      var slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
+                      var bin = '';
+                      var STEP = 32768;
+                      for (var j = 0; j < slice.length; j += STEP) {
+                        bin += String.fromCharCode.apply(
+                          null,
+                          slice.subarray(j, Math.min(j + STEP, slice.length))
+                        );
+                      }
+                      MuseContainerBridge.onBlobDownloadChunk(downloadId, btoa(bin));
+                    }
+                    MuseContainerBridge.onBlobDownloadEnd(downloadId);
+                  });
+                }).catch(function(e) { fail(e && e.message); });
+              } catch (e) {
+                fail(e && e.message);
+              }
+            })();
+        """.trimIndent()
+        webView.post { webView.evaluateJavascript(js, null) }
+        Toast.makeText(webView.context, "Mengunduh…", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun fallbackDownloadName(contentDisposition: String, mimeType: String): String {
+        val fromDisposition = runCatching {
+            URLUtil.guessFileName("", contentDisposition, mimeType)
+        }.getOrNull()
+        if (!fromDisposition.isNullOrBlank() && fromDisposition != "downloadfile.bin") {
+            return fromDisposition
+        }
+        val cleanMime = mimeType.substringBefore(';').trim()
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime) ?: "bin"
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        return "muse-download-$stamp.$ext"
     }
 
     fun pauseOtherWebViews(exceptId: String? = null) {
@@ -403,8 +507,141 @@ class MuseWebViewManager {
     }
 
     private inner class MuseUsageBridge(
-        private val accountId: String
+        private val accountId: String,
+        private val appContext: Context
     ) {
+        // --- Unduhan blob:/data: (ditulis bertahap dari potongan base64 JS) ---
+        private val blobLock = Any()
+        private var blobDownloadId: String? = null
+        private var blobOutput: OutputStream? = null
+        private var blobMediaUri: Uri? = null
+        private var blobFile: File? = null
+        private var blobFileName: String = ""
+
+        @JavascriptInterface
+        fun onBlobDownloadStart(downloadId: String, fileName: String, mimeType: String) {
+            synchronized(blobLock) {
+                closeBlobLocked(deletePartial = true)
+                val safeName = sanitizeFileName(fileName)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        // API 29+: MediaStore.Downloads, tanpa izin storage.
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                            put(
+                                MediaStore.Downloads.MIME_TYPE,
+                                mimeType.ifBlank { "application/octet-stream" }
+                            )
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val resolver = appContext.contentResolver
+                        val uri = resolver.insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            values
+                        ) ?: error("MediaStore insert gagal")
+                        blobMediaUri = uri
+                        blobOutput = resolver.openOutputStream(uri)
+                            ?: error("openOutputStream gagal")
+                    } else {
+                        // API 26-28: folder Download khusus aplikasi (tanpa izin).
+                        val dir = appContext.getExternalFilesDir(
+                            Environment.DIRECTORY_DOWNLOADS
+                        ) ?: error("Folder unduhan tidak tersedia")
+                        if (!dir.exists()) dir.mkdirs()
+                        var file = File(dir, safeName)
+                        var suffix = 1
+                        while (file.exists()) {
+                            val dot = safeName.lastIndexOf('.')
+                            val base = if (dot > 0) safeName.substring(0, dot) else safeName
+                            val ext = if (dot > 0) safeName.substring(dot) else ""
+                            file = File(dir, "$base ($suffix)$ext")
+                            suffix++
+                        }
+                        blobFile = file
+                        blobOutput = FileOutputStream(file)
+                    }
+                    blobDownloadId = downloadId
+                    blobFileName = safeName
+                }.onFailure {
+                    closeBlobLocked(deletePartial = true)
+                    toastOnMain("Gagal memulai unduhan")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobDownloadChunk(downloadId: String, base64: String) {
+            synchronized(blobLock) {
+                if (downloadId != blobDownloadId) return
+                val out = blobOutput ?: return
+                runCatching {
+                    out.write(Base64.decode(base64, Base64.DEFAULT))
+                }.onFailure {
+                    closeBlobLocked(deletePartial = true)
+                    toastOnMain("Gagal menulis unduhan")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobDownloadEnd(downloadId: String) {
+            synchronized(blobLock) {
+                if (downloadId != blobDownloadId) return
+                val name = blobFileName
+                runCatching { blobOutput?.flush() }
+                closeBlobLocked(deletePartial = false, publish = true)
+                toastOnMain("Tersimpan di Download: $name")
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobDownloadError(downloadId: String, message: String) {
+            synchronized(blobLock) {
+                if (downloadId != blobDownloadId) return
+                closeBlobLocked(deletePartial = true)
+                toastOnMain("Gagal mengunduh file")
+            }
+        }
+
+        private fun closeBlobLocked(deletePartial: Boolean, publish: Boolean = false) {
+            runCatching { blobOutput?.close() }
+            blobOutput = null
+            val uri = blobMediaUri
+            if (uri != null) {
+                if (deletePartial) {
+                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                } else if (publish && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    runCatching {
+                        appContext.contentResolver.update(uri, values, null, null)
+                    }
+                }
+            }
+            blobMediaUri = null
+            if (deletePartial) {
+                runCatching { blobFile?.delete() }
+            }
+            blobFile = null
+            blobDownloadId = null
+            blobFileName = ""
+        }
+
+        private fun sanitizeFileName(name: String): String {
+            val clean = name.substringAfterLast('/')
+                .substringAfterLast('\\')
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .trim()
+            return clean.ifBlank { "muse-download.bin" }
+        }
+
+        private fun toastOnMain(message: String) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+
         @JavascriptInterface
         fun onUsageParsed(jsonPayload: String, isManual: Boolean) {
             val parsed = runCatching {
