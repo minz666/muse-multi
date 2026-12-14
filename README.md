@@ -2,7 +2,7 @@
 
 **Muse Multi** (`com.museai.container`) adalah aplikasi Android native (Kotlin + Jetpack Compose) yang berfungsi sebagai *container multi-akun* untuk `https://muse.ai`, dengan isolasi sesi penuh per profil melalui `androidx.webkit` (`ProfileStore` & `WebViewCompat.setProfile`). UI memakai gaya **Neo-Bento**.
 
-> **Versi saat ini:** `v1.3.4` (`versionCode 8`)
+> **Versi saat ini:** `v1.3.5` (`versionCode 9`)
 
 ---
 
@@ -17,6 +17,9 @@
 - **Workspace WebView (`WebViewWorkspaceScreen`)**: File chooser untuk upload, `DownloadManager` untuk unduhan, penanganan tombol *Back*, serta tombol pengalih akun **floating & draggable** yang menyimpan posisi terakhir.
 - **Sinkronisasi Kuota Token Otomatis (`v1.3.0`)**: Membaca kuota **Weekly** (persentase terpakai & tanggal reset) dan **Additional Tokens** (persentase terpakai, sisa token, status permanen) secara otomatis tanpa membuka menu General, melalui Server Action `fetchSubscriptionAction` pada sesi `muse.ai` yang sudah login.
 - **Release Optimization**: R8 minification (`isMinifyEnabled = true`), resource shrinking (`isShrinkResources = true`), akselerasi hardware, dan dukungan high refresh rate.
+
+### Fitur Baru v1.3.5 (watchdog unduhan blob)
+- Unduhan `blob:`/`data:` sekarang punya watchdog 25 detik: kalau macet, muncul toast "Unduhan macet di tahap: ..." yang menyebut tahap terakhirnya (menunggu JS / js jalan / dari registry / fetch blob / blob ketemu / menulis), tidak diam saja. Pengiriman potongan base64 diperkecil dan diberi jeda antar-potongan supaya renderer tidak membeku pada file besar, plus cadangan `FileReader` bila `arrayBuffer()` tidak tersedia.
 
 ### Fitur Baru v1.3.4 (unduhan selalu di folder Download publik)
 - Unduhan `blob:`/`data:` sekarang selalu tersimpan di folder **Download** publik di semua versi Android: Android 10+ lewat `MediaStore.Downloads`, Android 8–9 langsung ke folder Download publik (izin `WRITE_EXTERNAL_STORAGE` khusus `maxSdkVersion 28`, diminta saat aplikasi dibuka) dan didaftarkan ke MediaStore supaya langsung terlihat di Files. Sebelumnya Android 8–9 tersimpan di folder khusus aplikasi.

@@ -44,6 +44,10 @@ import org.json.JSONObject
 
 class MuseWebViewManager {
     private val cachedWebViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
+
+    // Unduhan blob yang sedang berjalan: downloadId -> tahap terakhir.
+    // Dipakai watchdog supaya unduhan yang macet tidak diam saja.
+    private val pendingBlobStages = mutableMapOf<String, String>()
     private val progressCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val usageCallbacks = mutableMapOf<String, (MuseUsageQuota, Boolean) -> Unit>()
     private val syncFailedCallbacks = mutableMapOf<String, () -> Unit>()
@@ -346,6 +350,23 @@ class MuseWebViewManager {
     ) {
         val downloadId = UUID.randomUUID().toString()
         val fallbackName = fallbackDownloadName(contentDisposition, mimeType)
+        synchronized(pendingBlobStages) {
+            pendingBlobStages[downloadId] = "menunggu JS"
+        }
+        // Watchdog: kalau dalam 25 detik unduhan belum selesai/gagal,
+        // beri tahu pengguna macetnya di tahap apa, jangan diam saja.
+        Handler(Looper.getMainLooper()).postDelayed({
+            val stage = synchronized(pendingBlobStages) {
+                pendingBlobStages.remove(downloadId)
+            }
+            if (stage != null) {
+                Toast.makeText(
+                    webView.context,
+                    "Unduhan macet di tahap: $stage",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }, 25_000)
         val js = """
             (function() {
               var url = ${JSONObject.quote(url)};
@@ -357,13 +378,20 @@ class MuseWebViewManager {
                   MuseContainerBridge.onBlobDownloadError(downloadId, String(msg || 'gagal'));
                 } catch (e) {}
               }
-              function sendBlob(blob) {
-                var type = blob.type || fallbackMime || 'application/octet-stream';
-                return blob.arrayBuffer().then(function(buf) {
-                  var bytes = new Uint8Array(buf);
-                  MuseContainerBridge.onBlobDownloadStart(downloadId, name, type);
-                  var CHUNK = 393216;
-                  for (var off = 0; off < bytes.length; off += CHUNK) {
+              function stage(s) {
+                try { MuseContainerBridge.onBlobDownloadDebug(downloadId, s); } catch (e) {}
+              }
+              function sendBytes(bytes, type) {
+                MuseContainerBridge.onBlobDownloadStart(downloadId, name, type);
+                stage('menulis ' + bytes.length + ' byte');
+                var CHUNK = 196608;
+                var off = 0;
+                function next() {
+                  try {
+                    if (off >= bytes.length) {
+                      MuseContainerBridge.onBlobDownloadEnd(downloadId);
+                      return;
+                    }
                     var slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
                     var bin = '';
                     var STEP = 32768;
@@ -374,8 +402,32 @@ class MuseWebViewManager {
                       );
                     }
                     MuseContainerBridge.onBlobDownloadChunk(downloadId, btoa(bin));
+                    off += CHUNK;
+                    setTimeout(next, 0);
+                  } catch (e) {
+                    fail('kirim: ' + (e && e.message));
                   }
-                  MuseContainerBridge.onBlobDownloadEnd(downloadId);
+                }
+                next();
+              }
+              function sendBlob(blob) {
+                var type = blob.type || fallbackMime || 'application/octet-stream';
+                stage('blob ketemu ' + blob.size + ' byte');
+                if (blob.arrayBuffer) {
+                  return blob.arrayBuffer().then(function(buf) {
+                    sendBytes(new Uint8Array(buf), type);
+                  });
+                }
+                return new Promise(function(resolve, reject) {
+                  var reader = new FileReader();
+                  reader.onload = function() {
+                    try {
+                      sendBytes(new Uint8Array(reader.result), type);
+                      resolve();
+                    } catch (e) { reject(e); }
+                  };
+                  reader.onerror = function() { reject(new Error('filereader gagal')); };
+                  reader.readAsArrayBuffer(blob);
                 });
               }
               function viaXhr() {
@@ -393,6 +445,7 @@ class MuseWebViewManager {
               }
               var name = '';
               try {
+                stage('js jalan');
                 var anchors = document.querySelectorAll('a[download]');
                 for (var i = 0; i < anchors.length; i++) {
                   if (anchors[i].href === url && anchors[i].getAttribute('download')) {
@@ -405,9 +458,11 @@ class MuseWebViewManager {
                 var registered = window.__museBlobRegistry &&
                   window.__museBlobRegistry[url];
                 if (registered) {
+                  stage('dari registry');
                   sendBlob(registered).catch(function(e) { fail(e && e.message); });
                   return;
                 }
+                stage('fetch blob');
                 // 2) fetch, lalu 3) XHR sebagai cadangan.
                 fetch(url).then(function(r) {
                   if (!r.ok && url.indexOf('blob:') !== 0 && url.indexOf('data:') !== 0) {
@@ -555,6 +610,15 @@ class MuseWebViewManager {
         private var blobFileName: String = ""
 
         @JavascriptInterface
+        fun onBlobDownloadDebug(downloadId: String, stage: String) {
+            synchronized(pendingBlobStages) {
+                if (pendingBlobStages.containsKey(downloadId)) {
+                    pendingBlobStages[downloadId] = stage
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onBlobDownloadStart(downloadId: String, fileName: String, mimeType: String) {
             synchronized(blobLock) {
                 closeBlobLocked(deletePartial = true)
@@ -633,6 +697,9 @@ class MuseWebViewManager {
 
         @JavascriptInterface
         fun onBlobDownloadEnd(downloadId: String) {
+            synchronized(pendingBlobStages) {
+                pendingBlobStages.remove(downloadId)
+            }
             synchronized(blobLock) {
                 if (downloadId != blobDownloadId) return
                 val name = blobFileName
@@ -656,6 +723,9 @@ class MuseWebViewManager {
 
         @JavascriptInterface
         fun onBlobDownloadError(downloadId: String, message: String) {
+            synchronized(pendingBlobStages) {
+                pendingBlobStages.remove(downloadId)
+            }
             synchronized(blobLock) {
                 // Error bisa datang sebelum onBlobDownloadStart (mis. fetch
                 // blob gagal), saat blobDownloadId masih null. Tetap beri
