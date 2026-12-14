@@ -5,6 +5,7 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -578,10 +579,22 @@ class MuseWebViewManager {
                         blobOutput = resolver.openOutputStream(uri)
                             ?: error("openOutputStream gagal")
                     } else {
-                        // API 26-28: folder Download khusus aplikasi (tanpa izin).
-                        val dir = appContext.getExternalFilesDir(
+                        // API 26-28: folder Download publik (perlu izin
+                        // WRITE_EXTERNAL_STORAGE, diminta MainActivity).
+                        // Kalau gagal, jatuh ke folder khusus aplikasi.
+                        @Suppress("DEPRECATION")
+                        val publicDir = Environment.getExternalStoragePublicDirectory(
                             Environment.DIRECTORY_DOWNLOADS
-                        ) ?: error("Folder unduhan tidak tersedia")
+                        )
+                        val dir = try {
+                            if (!publicDir.exists()) publicDir.mkdirs()
+                            if (publicDir.canWrite()) publicDir
+                            else error("Folder Download publik tidak bisa ditulis")
+                        } catch (e: Exception) {
+                            appContext.getExternalFilesDir(
+                                Environment.DIRECTORY_DOWNLOADS
+                            ) ?: error("Folder unduhan tidak tersedia")
+                        }
                         if (!dir.exists()) dir.mkdirs()
                         var file = File(dir, safeName)
                         var suffix = 1
@@ -623,8 +636,20 @@ class MuseWebViewManager {
             synchronized(blobLock) {
                 if (downloadId != blobDownloadId) return
                 val name = blobFileName
+                val finishedFile = blobFile
                 runCatching { blobOutput?.flush() }
                 closeBlobLocked(deletePartial = false, publish = true)
+                if (finishedFile != null) {
+                    // Daftarkan ke MediaStore supaya langsung terlihat di Files.
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            appContext,
+                            arrayOf(finishedFile.absolutePath),
+                            null,
+                            null
+                        )
+                    }
+                }
                 toastOnMain("Tersimpan di Download: $name")
             }
         }

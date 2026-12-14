@@ -50,6 +50,10 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -86,6 +90,7 @@ class MainActivity : ComponentActivity() {
         dailyActivity = accountRepository.loadRecentDailyActivity()
         MuseNotificationHelper.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
+        requestStoragePermissionIfNeeded()
         handleNotificationIntent(intent)
 
         if (!webViewManager.isMultiProfileSupported) {
@@ -539,6 +544,15 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun requestStoragePermissionIfNeeded() {
+        // Android 10+ menulis ke folder Download publik lewat MediaStore,
+        // tanpa izin. Izin storage hanya untuk Android 8-9.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
